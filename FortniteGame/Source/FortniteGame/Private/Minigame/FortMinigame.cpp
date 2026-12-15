@@ -3276,20 +3276,62 @@ static bool BindClientMinigame(AFortMinigame* Minigame)
     return false;
 }
 
-// Binds every minigame already up in the world; returns how many were newly bound.
-static int32_t BindExistingClientMinigames(UWorld* World)
+// Binds every minigame already up in the world; returns how many were newly bound. OutInWorld, when
+// given, takes how many minigames the world holds at all, bound or not.
+static int32_t BindExistingClientMinigames(UWorld* World, int32_t* OutInWorld = nullptr)
 {
     int32_t NewlyBound = 0;
+    int32_t InWorld = 0;
     for (TObjectIterator<AFortMinigame> It; It; ++It)
     {
         AFortMinigame* Minigame = *It;
-        if (Minigame && !Minigame->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject) && Minigame->GetWorld() == World
-            && BindClientMinigame(Minigame))
+        if (Minigame && !Minigame->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject) && Minigame->GetWorld() == World)
         {
-            ++NewlyBound;
+            ++InWorld;
+            if (BindClientMinigame(Minigame))
+            {
+                ++NewlyBound;
+            }
         }
     }
+    if (OutInWorld)
+    {
+        *OutInWorld = InWorld;
+    }
     return NewlyBound;
+}
+
+// The 1s fallback scan for builds whose OnActorSpawned can't be found (see BindClientWorld): binds
+// each minigame once as it replicates in. State changes only are logged: the first scan, the first
+// scan that sees a minigame in the world, and every scan that binds one.
+static FTimerHandle RoundEndSlowMoFallbackTimer;
+static TWeakObjectPtr<UWorld> RoundEndSlowMoFallbackWorld;
+static void StartRoundEndSlowMoFallbackScan(UWorld* World)
+{
+    RoundEndSlowMoFallbackWorld = World;
+    TWeakObjectPtr<UWorld> WeakWorld = World;
+    World->GetTimerManager().SetTimer(RoundEndSlowMoFallbackTimer, FTimerDelegate::CreateLambda([WeakWorld, Scans = 0, LastInWorld = -1]() mutable
+    {
+        UWorld* TimerWorld = WeakWorld.Get();
+        if (!TimerWorld || RoundEndSlowMoClientWorld.Get() != TimerWorld)
+        {
+            return;
+        }
+        ++Scans;
+        int32_t InWorld = 0;
+        const int32_t NewlyBound = BindExistingClientMinigames(TimerWorld, &InWorld);
+        if (NewlyBound)
+        {
+            UE_LOG(LogMinigame, Log, TEXT("RoundEndSlowMo: bound %d minigame(s) that arrived after this client in %s (1s fallback scan #%d, %d in the world; the world's OnActorSpawned wasn't found)"),
+                NewlyBound, *TimerWorld->GetName(), Scans, InWorld);
+        }
+        else if (Scans == 1 || (InWorld && !LastInWorld))
+        {
+            UE_LOG(LogMinigame, Log, TEXT("RoundEndSlowMo: 1s fallback scan #%d in %s sees %d minigame(s), none newly bound"),
+                Scans, *TimerWorld->GetName(), InWorld);
+        }
+        LastInWorld = InWorld;
+    }), 1.0f, true);
 }
 #endif
 
@@ -3302,9 +3344,14 @@ bool AFortMinigame::BindClientWorld(UWorld* World)
     }
     if (RoundEndSlowMoClientWorld.Get() == World)
     {
-        // Bound when this client arrived here; minigames spawned since were bound as they spawned. There
-        // is deliberately no rescan: it would run for the whole session to catch a spawn the handler
-        // already sees.
+        // Bound when this client arrived here; minigames spawned since were bound as they spawned, or
+        // by the fallback scan where the spawn broadcast can't be reached. Re-setting that scan here
+        // covers a timer the world dropped (a travel that kept the world, a cleared handle): setting
+        // the same handle again replaces the timer, it never doubles it.
+        if (RoundEndSlowMoFallbackWorld.Get() == World)
+        {
+            StartRoundEndSlowMoFallbackScan(World);
+        }
         return true;
     }
     RoundEndSlowMoClientWorld = World;
@@ -3323,24 +3370,14 @@ bool AFortMinigame::BindClientWorld(UWorld* World)
         // Epic's trigger is the spawn broadcast; where the finder can't reach it, a 1s timer scan is
         // the fallback. It only runs on those builds, binds each minigame once, and stops with the
         // world (the next BindClientWorld replaces it).
-        static FTimerHandle FallbackTimer;
-        TWeakObjectPtr<UWorld> WeakWorld = World;
-        World->GetTimerManager().SetTimer(FallbackTimer, FTimerDelegate::CreateLambda([WeakWorld]()
-        {
-            UWorld* TimerWorld = WeakWorld.Get();
-            if (!TimerWorld || RoundEndSlowMoClientWorld.Get() != TimerWorld)
-            {
-                return;
-            }
-            if (const int32_t NewlyBound = BindExistingClientMinigames(TimerWorld))
-            {
-                UE_LOG(LogMinigame, Log, TEXT("RoundEndSlowMo: bound %d minigame(s) that arrived after this client (1s fallback scan; the world's OnActorSpawned wasn't found)"),
-                    NewlyBound);
-            }
-        }), 1.0f, true);
+        StartRoundEndSlowMoFallbackScan(World);
     }
-    UE_LOG(LogMinigame, Log, TEXT("RoundEndSlowMo: this client's minigames play the CurveFloat_0 slow motion at a round's and game's end (StateChangedDelegate, %d already up%s)"),
-        Existing, Handle.IsValid() ? L", bound as they spawn (UWorld::OnActorSpawned)" : L"; can't be bound as they spawn: the world's OnActorSpawned wasn't found, a 1s fallback scan binds them as they arrive");
+    else
+    {
+        RoundEndSlowMoFallbackWorld = nullptr;
+    }
+    UE_LOG(LogMinigame, Log, TEXT("RoundEndSlowMo: this client's minigames in %s play the CurveFloat_0 slow motion at a round's and game's end (StateChangedDelegate, %d already up%s)"),
+        *World->GetName(), Existing, Handle.IsValid() ? L", bound as they spawn (UWorld::OnActorSpawned)" : L"; can't be bound as they spawn: the world's OnActorSpawned wasn't found, a 1s fallback scan binds them as they arrive");
     return true;
 #else
     (void)World;
