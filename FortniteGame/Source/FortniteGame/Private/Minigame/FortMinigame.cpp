@@ -3237,11 +3237,11 @@ bool AFortMinigame::HookClientNatives()
 }
 
 #if !UE_SERVER
-static void BindClientMinigame(AFortMinigame* Minigame)
+static bool BindClientMinigame(AFortMinigame* Minigame)
 {
     if (!Minigame || !HandleStateChangedForRoundEndSlowMoFunction || Minigame->Role == ROLE_Authority)
     {
-        return;
+        return false;
     }
     FMulticastScriptDelegate& StateChanged = Minigame->StateChangedDelegate;
     StateChanged.AddUniqueDynamic(Minigame, HandleStateChangedForRoundEndSlowMoFunction->GetFName());
@@ -3271,7 +3271,25 @@ static void BindClientMinigame(AFortMinigame* Minigame)
         {
             UE_LOG(LogMinigame, Log, TEXT("RoundEndSlowMo: %s first bound in state %d, not armed"), *Minigame->GetName(), Minigame->CurrentState.Value);
         }
+        return true;
     }
+    return false;
+}
+
+// Binds every minigame already up in the world; returns how many were newly bound.
+static int32_t BindExistingClientMinigames(UWorld* World)
+{
+    int32_t NewlyBound = 0;
+    for (TObjectIterator<AFortMinigame> It; It; ++It)
+    {
+        AFortMinigame* Minigame = *It;
+        if (Minigame && !Minigame->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject) && Minigame->GetWorld() == World
+            && BindClientMinigame(Minigame))
+        {
+            ++NewlyBound;
+        }
+    }
+    return NewlyBound;
 }
 #endif
 
@@ -3296,18 +3314,33 @@ bool AFortMinigame::BindClientWorld(UWorld* World)
     {
         BindClientMinigame(Actor ? Cast<AFortMinigame>(reinterpret_cast<UObject*>(Actor)) : nullptr);
     }));
-    int32_t Existing = 0;
-    for (TObjectIterator<AFortMinigame> It; It; ++It)
+    const int32_t Existing = BindExistingClientMinigames(World);
+    if (!Handle.IsValid())
     {
-        AFortMinigame* Minigame = *It;
-        if (Minigame && !Minigame->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject) && Minigame->GetWorld() == World)
+        // 12.30's client is such a build: ResolveOnActorSpawned finds no broadcast it can take in
+        // UWorld::SpawnActor, and the island's minigame replicates in after the local controller
+        // arrives (0 already up at hub entry), so without a spawn event nothing would ever bind.
+        // Epic's trigger is the spawn broadcast; where the finder can't reach it, a 1s timer scan is
+        // the fallback. It only runs on those builds, binds each minigame once, and stops with the
+        // world (the next BindClientWorld replaces it).
+        static FTimerHandle FallbackTimer;
+        TWeakObjectPtr<UWorld> WeakWorld = World;
+        World->GetTimerManager().SetTimer(FallbackTimer, FTimerDelegate::CreateLambda([WeakWorld]()
         {
-            BindClientMinigame(Minigame);
-            ++Existing;
-        }
+            UWorld* TimerWorld = WeakWorld.Get();
+            if (!TimerWorld || RoundEndSlowMoClientWorld.Get() != TimerWorld)
+            {
+                return;
+            }
+            if (const int32_t NewlyBound = BindExistingClientMinigames(TimerWorld))
+            {
+                UE_LOG(LogMinigame, Log, TEXT("RoundEndSlowMo: bound %d minigame(s) that arrived after this client (1s fallback scan; the world's OnActorSpawned wasn't found)"),
+                    NewlyBound);
+            }
+        }), 1.0f, true);
     }
     UE_LOG(LogMinigame, Log, TEXT("RoundEndSlowMo: this client's minigames play the CurveFloat_0 slow motion at a round's and game's end (StateChangedDelegate, %d already up%s)"),
-        Existing, Handle.IsValid() ? L", bound as they spawn (UWorld::OnActorSpawned)" : L"; can't be bound as they spawn: the world's OnActorSpawned wasn't found");
+        Existing, Handle.IsValid() ? L", bound as they spawn (UWorld::OnActorSpawned)" : L"; can't be bound as they spawn: the world's OnActorSpawned wasn't found, a 1s fallback scan binds them as they arrive");
     return true;
 #else
     (void)World;

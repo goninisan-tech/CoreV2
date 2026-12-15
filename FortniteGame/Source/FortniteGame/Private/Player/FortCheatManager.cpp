@@ -6785,7 +6785,8 @@ namespace
     // time with a 0.03..0.04 floor, as the native timeline plays it. Nothing here runs per frame while idle:
     // the tick below is enqueued when an end is heard and re-enqueues only while the sequence is pending or
     // playing, and binding rides the local controller's arrival in a world
-    // (APlayerController::OnLocalControllerChanged) and UWorld::OnActorSpawned, never a rescan or a poll.
+    // (APlayerController::OnLocalControllerChanged) and UWorld::OnActorSpawned; only where that broadcast
+    // can't be found (12.30's client) does a 1s fallback scan bind minigames as they arrive.
 
     static bool bRoundEndSlowMo = true;
 
