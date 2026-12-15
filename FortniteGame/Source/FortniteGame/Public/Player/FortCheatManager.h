@@ -313,12 +313,29 @@ public:
     static bool IsInPossession(const AFortPlayerController* PlayerController);
 
     // Client (#152): "cheat togglebloom [on | off]", "cheat togglerecoil [on | off]" (this player's guns' spread and
-    // recoil, which only their game simulates) and "cheat copytargetpath [class | mesh | name]" (what they look at, to
-    // their clipboard) run here, not on the server; true when Msg was one of them.
+    // recoil, which only their game simulates), "cheat copytargetpath [class | mesh | name]" (what they look at, to
+    // their clipboard) and "cheat roundendslowmo [on | off]" (this player's Creative round/game end slow motion)
+    // run here, not on the server; true when Msg was one of them.
     static bool RunClientCheatCommand(class APlayerController* PlayerController, const FString& Msg);
     // Client (#149): every frame, while the server has bInfiniteAmmo on for this player, the equipped weapon's magazine as
     // this client counts it stays full, so its own shots never empty it and start a reload. Nothing is hooked.
     static void StartInfiniteMagazineView();
+    // Client: binds this client's Creative minigames (AFortMinigame::BindClientWorld, once per world as the
+    // local controller arrives there, and each minigame as it spawns) so a round's end (PostRoundEnd, 11.00+)
+    // and the game's end (PostGameEnd) play Athena_GameState_C's CurveFloat_0 slow motion and the win effects
+    // on this client, in a hub game as in a direct island match. The server's time dilation is not touched,
+    // so each player gets it at their own pace, as the native victory slow motion does. On by default;
+    // "cheat roundendslowmo [on | off]" turns it off for this player. Nothing is hooked and nothing polls:
+    // the minigames' own delegates, broadcast on this client as their state replicates, and a tick that runs
+    // only while the sequence is pending or playing.
+    static void StartRoundEndSlowMoView();
+    // Client, from AFortMinigame's round/game end handlers as a round or game ends: schedules the sequence
+    // for when it is due (an early signal waits a moment, the Post state plays next tick), so a direct
+    // island match whose native winner notice is ending the match (GamePhase EndGame by then) is left to
+    // that notice instead of getting a second slow motion and win effects on top of it. A hub game, whose
+    // match goes on and which never gets that notice, plays it. Only for a participant of the game;
+    // spectators and hub bystanders get nothing.
+    static void OnMinigameRoundOrGameEnded(class AFortMinigame* Minigame, bool bGameEnd, const wchar_t* Signal, float DelaySeconds);
 
     // Core's own command, "cheat skin <HID or CID | reset>" ("cheat hero" too; #134, #136): the player wears that hero's
     // look (a Save the World HID_*, a Battle Royale HID_*_Athena_*, or a CID_* outfit's hero), replicated to everyone.

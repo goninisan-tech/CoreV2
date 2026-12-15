@@ -8,6 +8,7 @@
 #include "AI/Navigation/NavigationSystem.h"
 #include "Athena/AI/FortAthenaAIBotCustomizationData.h"
 #include "Athena/FortGameModeAthena.h"
+#include "Athena/FortGameStateAthena.h"
 #include "Athena/FortPlayerControllerAthena.h"
 #include "Athena/Mutators/FortAthenaMutator_Bots.h"
 #include "Athena/Mutators/FortAthenaMutator_SpawningPolicyData.h"
@@ -50,11 +51,13 @@
 #include "ObjectLayout.h"
 #include "GameThread.h"
 #include "GameplayEffect.h"
+#include "HAL/PlatformTime.h"
 #include "HAL/UnrealMemory.h"
 #include "Math/UnrealMathUtility.h"
 #include "Misc/Char.h"
 #include "Misc/CString.h"
 #include "Misc/Optional.h"
+#include "Minigame/FortMinigame.h"
 #include "Missions/FortMission.h"
 #include "Missions/FortMissionForceSuccessParams.h"
 #include "Missions/FortMissionInfo.h"
@@ -825,6 +828,7 @@ static constexpr FCoreCheat CoreCheats[] = {
     { L"World", nullptr, L"spawnactor <class | path | LF_name | mesh path> [scale]", L"spawn an actor, an LF_ plot or a static mesh (spawn)", ECheatMode::Both },
     { L"World", nullptr, L"spawnbot [count]", L"Phoebe bots around you, 50 at most (bot; 11.00+)", ECheatMode::BattleRoyale },
     { L"World", nullptr, L"copytargetpath [class | mesh | name]", L"copy what you look at", ECheatMode::Both },
+    { L"World", nullptr, L"roundendslowmo [on | off]", L"Creative round/game end slow motion, your game only (on by default)", ECheatMode::BattleRoyale },
     { L"World", L"Slomo", L"slomo <speed>", L"game speed, for everyone", ECheatMode::Both },
     { L"World", L"DestroyTarget", L"destroytarget", L"destroy what you look at", ECheatMode::Both },
     { L"World", L"DamageTarget", L"damagetarget <amount>", L"damage what you look at", ECheatMode::Both },
@@ -6758,6 +6762,363 @@ static FString ToggleWeaponStats(EWeaponStatCheat Cheat, const FString& Word)
 namespace
 {
 
+    // ---- "cheat roundendslowmo", on the client ------------------------------------------------------------------
+    //
+    // A Creative round's end and the game's end play the victory slow motion on this client, in a hub game as
+    // in a direct island match. Direct, the island is the match: the game's end is the match's end, the winner
+    // notice (ClientNotifyWon, from the game mode's StartEndGamePhase) plays PlayWinEffects and, through
+    // ClientNotifyTeamWon, GameState->OnWinnerAnnounced, whose Timeline_0 plays Athena_GameState_C's
+    // CurveFloat_0. In a hub the island is a plot inside the hub's match, which goes on: only the minigame
+    // ends, no winner is announced for the match, and neither the notice nor the timeline ever comes. What
+    // does come, on both routes, is the minigame's own end: CurrentState replicating (StateChangedDelegate
+    // with PostRoundEnd from 11.00 and PostGameEnd), and where the build broadcasts them here, the early
+    // MinigameHideHUDDelegate and MinigameEndGameDelegate at the winner display, about 2.05s before the Post
+    // state on the island this was measured on. Core binds those (AFortMinigame::BindClientWorld, once per
+    // world as the local controller arrives there, and each minigame as it spawns) and plays the sequence
+    // here, unless the match itself is ending by then (GamePhase EndGame): then the native notice is playing
+    // it already and Core adds nothing. The dilation is this client's own (SetGlobalTimeDilation here; the
+    // server stays at 1.0), as the native timeline's is, so each participant gets it at their own pace and a
+    // hub bystander, who is not a participant, gets nothing at all. No winner notice is sent, so no victory
+    // screen, cursor or input lock comes with it.
+    //
+    // The curve is CurveFloat_0: a game-time curve advanced by dilation times real time, about 2.31s of real
+    // time with a 0.03..0.04 floor, as the native timeline plays it. Nothing here runs per frame while idle:
+    // the tick below is enqueued when an end is heard and re-enqueues only while the sequence is pending or
+    // playing, and binding rides the local controller's arrival in a world
+    // (APlayerController::OnLocalControllerChanged) and UWorld::OnActorSpawned, never a rescan or a poll.
+
+    static bool bRoundEndSlowMo = true;
+
+    // Athena_GameState_C's CurveFloat_0, the native victory slow motion's curve: keys embedded rather than
+    // read off the asset, a subobject of the game state's Blueprint no machine can load by path. It is a
+    // game-time curve: the native timeline advances by dilation times real time, so its 0.35s takes about
+    // 2.31s of real time, most of it in the 0.03..0.04 floor. Cubic between keys, linear into the last; the
+    // two middle keys carry their tangents, the rest are flat, which is what makes the floor hold.
+    struct FCurveFloat0Key
+    {
+        float Time;
+        float Value;
+        float Tangent;
+    };
+    static constexpr FCurveFloat0Key CurveFloat0Keys[] = {
+        { 0.09f, 1.0f, 0.0f },
+        { 0.095f, 0.03f, 0.0f },
+        { 0.155f, 0.04f, 0.0f },
+        { 0.17599103f, 0.32637918f, 23.63183f },
+        { 0.19879407f, 0.6317382f, 5.6804585f },
+        { 0.35f, 1.0f, 0.0f },
+    };
+    static constexpr float CurveFloat0Length = 0.35f;
+
+    static float CurveFloat0Value(float CurveTime)
+    {
+        if (CurveTime <= CurveFloat0Keys[0].Time)
+        {
+            return CurveFloat0Keys[0].Value;
+        }
+        for (int32_t Index = 1; Index < static_cast<int32_t>(UE_ARRAY_COUNT(CurveFloat0Keys)); ++Index)
+        {
+            const FCurveFloat0Key& Key = CurveFloat0Keys[Index];
+            if (CurveTime > Key.Time)
+            {
+                continue;
+            }
+            const FCurveFloat0Key& Previous = CurveFloat0Keys[Index - 1];
+            const float Span = Key.Time - Previous.Time;
+            const float Fraction = Span > 0.0f ? (CurveTime - Previous.Time) / Span : 1.0f;
+            if (Index == static_cast<int32_t>(UE_ARRAY_COUNT(CurveFloat0Keys)) - 1)
+            {
+                // The last segment is linear (RCIM_Linear); the rest are cubic (RCIM_Cubic).
+                return Previous.Value + (Key.Value - Previous.Value) * Fraction;
+            }
+            const float Fraction2 = Fraction * Fraction;
+            const float Fraction3 = Fraction2 * Fraction;
+            const float Value = (2.0f * Fraction3 - 3.0f * Fraction2 + 1.0f) * Previous.Value
+                + (Fraction3 - 2.0f * Fraction2 + Fraction) * Span * Previous.Tangent
+                + (-2.0f * Fraction3 + 3.0f * Fraction2) * Key.Value
+                + (Fraction3 - Fraction2) * Span * Key.Tangent;
+            return FMath::Clamp(Value, 0.01f, 1.0f);
+        }
+        return 1.0f;
+    }
+
+    // Curve time after RealSeconds of real time, advanced the way the native timeline advances it (dilation
+    // times real time, midpoint steps of at most 1ms of real time so the drop to the floor is not stepped
+    // over in one frame): the same real total, about 2.31s, at any frame rate.
+    static float AdvanceCurveFloat0(float CurveTime, float RealSeconds)
+    {
+        float RealRemaining = RealSeconds;
+        while (RealRemaining > 0.0f && CurveTime < CurveFloat0Length)
+        {
+            const float Step = FMath::Min(RealRemaining, 0.001f);
+            const float Dilation = CurveFloat0Value(CurveTime);
+            CurveTime += CurveFloat0Value(CurveTime + Dilation * Step * 0.5f) * Step;
+            RealRemaining -= Step;
+        }
+        return CurveTime;
+    }
+
+    static bool bRoundEndSlowMoPlaying = false;
+    static float RoundEndCurveTime = 0.0f;
+    static double RoundEndSlowMoStart = 0.0;
+    static double RoundEndSlowMoLastTick = 0.0;
+    static TWeakObjectPtr<UWorld> RoundEndSlowMoWorld;
+    static bool bRoundEndSlowMoTicking = false;
+
+    // An end heard now, played when it is due: an early signal waits a moment so a direct match's GamePhase
+    // replication (its native winner notice) wins the race it should, and the Post state plays next tick.
+    struct FPendingRoundEndSlowMo
+    {
+        TWeakObjectPtr<AFortPlayerControllerAthena> Controller;
+        TWeakObjectPtr<APawn> Pawn;
+        FString MinigameName;
+        FString Signal;
+        double EarliestStart = 0.0;
+        bool bGameEnd = false;
+        bool bPending = false;
+    };
+    static FPendingRoundEndSlowMo PendingRoundEndSlowMo;
+
+    // Whether the match itself is ending: a direct island match's native winner notice ends it (GamePhase
+    // EndGame), where a hub game leaves the hub's match running.
+    static bool IsMatchEndPhase(UWorld* World)
+    {
+        AFortGameStateAthena* GameState = World ? Cast<AFortGameStateAthena>(reinterpret_cast<UObject*>(World->GetGameState())) : nullptr;
+        return GameState && GameState->GamePhase >= EAthenaGamePhase::GetEndGame();
+    }
+
+    static void StopRoundEndSlowMo(UWorld* World)
+    {
+        if (bRoundEndSlowMoPlaying && World && RoundEndSlowMoWorld.Get() == World)
+        {
+            UGameplayStatics::SetGlobalTimeDilation(World, 1.0f);
+        }
+        bRoundEndSlowMoPlaying = false;
+        PendingRoundEndSlowMo.bPending = false;
+    }
+
+    // PlayWinEffects on this client, where the Blueprint event runs (Athena_PlayerController_C's, so it is
+    // resolved on the controller itself, the most derived class, not the native class): with a ranged
+    // weapon's definition, so the focus lines show whatever is in hand (a pickaxe would hide them). Nothing
+    // where the build has no such event. The pawn and weapon are logged: a null pawn or no weapon
+    // definition at all is a reason the Blueprint can show nothing even though the call was made.
+    static void PlayLocalWinEffects(AFortPlayerControllerAthena* Controller, APawn* Pawn)
+    {
+        UFunction* Function = Controller ? Controller->FindFunction(FName(L"PlayWinEffects", FNAME_Find)) : nullptr;
+        if (!Function)
+        {
+            UE_LOG(LogFortCheats, Log, TEXT("RoundEndSlowMo: this build has no PlayWinEffects event, the slow motion plays alone"));
+            return;
+        }
+        const UFortWeaponItemDefinition* Weapon = LoadAsset<UFortWeaponItemDefinition>(TEXT("/Game/Athena/Items/Weapons/WID_Assault_AutoHigh_Athena_R_Ore_T03"));
+        if (!Weapon && Controller->MyFortPawn && Controller->MyFortPawn->CurrentWeapon)
+        {
+            Weapon = Controller->MyFortPawn->CurrentWeapon->WeaponData;
+        }
+        UE_LOG(LogFortCheats, Log, TEXT("RoundEndSlowMo: PlayWinEffects on this client (pawn %s, weapon %s)"),
+            Pawn ? *Pawn->GetName() : L"none", Weapon ? *Weapon->GetName() : L"none");
+        Reflection::FParams Params(Function);
+        if (Params.Set(L"FinisherPawn", Pawn) && Params.Set(L"FinishingWeapon", Weapon)
+            && Params.Set(L"DeathCause", EDeathCause::GetUnspecified()) && Params.Set(L"bAudioOnly", false))
+        {
+            Params.Call(Controller);
+        }
+    }
+
+    static void StartRoundEndSlowMo(const FPendingRoundEndSlowMo& Pending)
+    {
+        AFortPlayerControllerAthena* Controller = Pending.Controller.Get();
+        UWorld* World = Controller ? Controller->GetWorld() : nullptr;
+        const wchar_t* const EndKind = Pending.bGameEnd ? L"game" : L"round";
+        if (!Controller || !World)
+        {
+            UE_LOG(LogFortCheats, Log, TEXT("RoundEndSlowMo: %s's %s end plays nothing (this player is gone)"), *Pending.MinigameName, EndKind);
+            return;
+        }
+        if (!bRoundEndSlowMo)
+        {
+            UE_LOG(LogFortCheats, Log, TEXT("RoundEndSlowMo: turned off, %s's %s end plays nothing"), *Pending.MinigameName, EndKind);
+            return;
+        }
+        if (IsMatchEndPhase(World))
+        {
+            UE_LOG(LogFortCheats, Log, TEXT("RoundEndSlowMo: %s's %s end is the match's end (GamePhase EndGame), the native winner notice plays it"),
+                *Pending.MinigameName, EndKind);
+            return;
+        }
+        // The win effect comes out with the slow motion, at its start, as it does with the winner notice: the
+        // focus lines' burst is stretched over the curve's floor.
+        APawn* Pawn = Pending.Pawn.Get() ? Pending.Pawn.Get() : Controller->GetPawn();
+        PlayLocalWinEffects(Controller, Pawn);
+        if (!UGameplayStatics::SetGlobalTimeDilation(World, CurveFloat0Value(0.0f)))
+        {
+            UE_LOG(LogFortCheats, Log, TEXT("RoundEndSlowMo: this build has no SetGlobalTimeDilation, %s's %s end gets the win effects only"),
+                *Pending.MinigameName, EndKind);
+            return;
+        }
+        bRoundEndSlowMoPlaying = true;
+        RoundEndSlowMoWorld = World;
+        RoundEndCurveTime = 0.0f;
+        RoundEndSlowMoStart = FPlatformTime::Seconds();
+        RoundEndSlowMoLastTick = RoundEndSlowMoStart;
+        UE_LOG(LogFortCheats, Log, TEXT("RoundEndSlowMo: %s's %s end plays the CurveFloat_0 slow motion and win effects on this client (about 2.31s real, floor 0.03; signal %s)"),
+            *Pending.MinigameName, EndKind, *Pending.Signal);
+    }
+
+    // Runs only while a sequence is pending or playing, then stops: no per-frame work at all while idle.
+    static void TickRoundEndSlowMo()
+    {
+        const double Now = FPlatformTime::Seconds();
+        if (PendingRoundEndSlowMo.bPending && Now >= PendingRoundEndSlowMo.EarliestStart)
+        {
+            const FPendingRoundEndSlowMo Pending = PendingRoundEndSlowMo;
+            PendingRoundEndSlowMo.bPending = false;
+            StartRoundEndSlowMo(Pending);
+        }
+        if (bRoundEndSlowMoPlaying)
+        {
+            UWorld* World = RoundEndSlowMoWorld.Get();
+            if (!World)
+            {
+                // Travelled out of the world it was playing in: the new world starts at its own dilation.
+                bRoundEndSlowMoPlaying = false;
+            }
+            else
+            {
+                // Curve time advances by dilation times real time, as the native timeline's does.
+                RoundEndCurveTime = AdvanceCurveFloat0(RoundEndCurveTime, static_cast<float>(Now - RoundEndSlowMoLastTick));
+                RoundEndSlowMoLastTick = Now;
+                if (RoundEndCurveTime >= CurveFloat0Length)
+                {
+                    bRoundEndSlowMoPlaying = false;
+                    UGameplayStatics::SetGlobalTimeDilation(World, 1.0f);
+                    UE_LOG(LogFortCheats, Log, TEXT("RoundEndSlowMo: CurveFloat_0 slow motion over after %.2fs real, this client's time dilation back to 1.00"),
+                        static_cast<float>(Now - RoundEndSlowMoStart));
+                }
+                else
+                {
+                    UGameplayStatics::SetGlobalTimeDilation(World, CurveFloat0Value(RoundEndCurveTime));
+                }
+            }
+        }
+        bRoundEndSlowMoTicking = (PendingRoundEndSlowMo.bPending || bRoundEndSlowMoPlaying) && GameThread::Enqueue(&TickRoundEndSlowMo);
+    }
+
+    static void EnsureRoundEndSlowMoTick()
+    {
+        if (!bRoundEndSlowMoTicking)
+        {
+            bRoundEndSlowMoTicking = GameThread::Enqueue(&TickRoundEndSlowMo);
+        }
+    }
+
+    static FString ToggleRoundEndSlowMo(const FString& Word)
+    {
+        bRoundEndSlowMo = Word.IsEmpty() ? !bRoundEndSlowMo : Word.Equals(TEXT("on"));
+        if (!bRoundEndSlowMo)
+        {
+            StopRoundEndSlowMo(RoundEndSlowMoWorld.Get());
+        }
+        return bRoundEndSlowMo
+            ? FString(TEXT("Round end slow motion ON: a Creative round's and game's end plays the native CurveFloat_0 slow motion on your game, in a hub game too"))
+            : FString(TEXT("Round end slow motion OFF: a Creative round's and game's end plays nothing of Core's on your game"));
+    }
+
+    // The local controller arrived in a world (a travel makes a new one): bind that world's minigames once.
+    // A sequence left pending or playing in the old world is over with it.
+    static void OnLocalControllerChangedForRoundEndSlowMo(APlayerController* PlayerController)
+    {
+        bRoundEndSlowMoPlaying = false;
+        PendingRoundEndSlowMo.bPending = false;
+        if (UWorld* World = PlayerController ? PlayerController->GetWorld() : nullptr)
+        {
+            AFortMinigame::BindClientWorld(World);
+        }
+    }
+}
+
+void UFortCheatManager::StartRoundEndSlowMoView()
+{
+#if !UE_SERVER
+    static bool bStarted = false;
+    if (!bStarted)
+    {
+        bStarted = true;
+        APlayerController::OnLocalControllerChanged = &OnLocalControllerChangedForRoundEndSlowMo;
+        // The world this client is already in, if any; later worlds bind as the local controller arrives.
+        if (UWorld* World = Natives::GWorld ? static_cast<UWorld*>(GWorld) : nullptr)
+        {
+            AFortMinigame::BindClientWorld(World);
+        }
+        UE_LOG(LogFortCheats, Log, TEXT("RoundEndSlowMo: on by default (cheat roundendslowmo off turns it off for this player)"));
+    }
+#endif
+}
+
+void UFortCheatManager::OnMinigameRoundOrGameEnded(AFortMinigame* Minigame, bool bGameEnd, const wchar_t* Signal, float DelaySeconds)
+{
+#if !UE_SERVER
+    const wchar_t* const EndKind = bGameEnd ? L"game" : L"round";
+    if (!Minigame)
+    {
+        return;
+    }
+    if (!bRoundEndSlowMo)
+    {
+        UE_LOG(LogFortCheats, Log, TEXT("RoundEndSlowMo: off, %s's %s end plays nothing (cheat roundendslowmo on)"), *Minigame->GetName(), EndKind);
+        return;
+    }
+    if (bRoundEndSlowMoPlaying || PendingRoundEndSlowMo.bPending)
+    {
+        UE_LOG(LogFortCheats, Log, TEXT("RoundEndSlowMo: the slow motion is already playing, %s's %s end adds nothing"), *Minigame->GetName(), EndKind);
+        return;
+    }
+    // A floor under the whole sequence, whatever signal path produced it: no two round/game end plays
+    // inside four seconds, so a signal that somehow repeats cannot loop the dilation.
+    static double LastRoundEndSlowMoAccepted = 0.0;
+    const double Now = FPlatformTime::Seconds();
+    if (LastRoundEndSlowMoAccepted > 0.0 && Now - LastRoundEndSlowMoAccepted < 4.0)
+    {
+        UE_LOG(LogFortCheats, Log, TEXT("RoundEndSlowMo: %s's %s end suppressed by the 4s cooldown (%.2fs since the last play, signal %s)"),
+            *Minigame->GetName(), EndKind, static_cast<float>(Now - LastRoundEndSlowMoAccepted), Signal ? Signal : L"PostState");
+        return;
+    }
+    AFortPlayerControllerAthena* Controller = Cast<AFortPlayerControllerAthena>(reinterpret_cast<UObject*>(LocalFortPlayerController()));
+    AFortPlayerState* LocalState = Controller ? Cast<AFortPlayerState>(reinterpret_cast<UObject*>(Controller->PlayerState)) : nullptr;
+    // A participant of the game, not a spectator (SpectatingPlayerArray, which GetParticipatingPlayers does
+    // not list) and not a hub bystander standing in another plot.
+    const TArray<AFortPlayerState*> Participants = Minigame->GetParticipatingPlayers();
+    if (!Controller || !LocalState || !Participants.Contains(LocalState))
+    {
+        UE_LOG(LogFortCheats, Log, TEXT("RoundEndSlowMo: %s's %s ended and this player is not a participant (%d participants), nothing plays"),
+            *Minigame->GetName(), EndKind, Participants.Num());
+        return;
+    }
+    LastRoundEndSlowMoAccepted = Now;
+    PendingRoundEndSlowMo.Controller = Controller;
+    PendingRoundEndSlowMo.Pawn = Controller->GetPawn();
+    PendingRoundEndSlowMo.MinigameName = Minigame->GetName();
+    PendingRoundEndSlowMo.Signal = Signal ? Signal : L"PostState";
+    // An early signal can beat a direct match's GamePhase replication by a few frames; the short wait is
+    // what keeps the direct route's native notice from getting a second slow motion on top of it. The Post
+    // state needs none: by then the phase has long replicated.
+    PendingRoundEndSlowMo.EarliestStart = Now + DelaySeconds;
+    PendingRoundEndSlowMo.bGameEnd = bGameEnd;
+    PendingRoundEndSlowMo.bPending = true;
+    UE_LOG(LogFortCheats, Log, TEXT("RoundEndSlowMo: %s's %s ended (%s), this player a participant of %d; playing in %.2fs unless the match is ending"),
+        *Minigame->GetName(), EndKind, *PendingRoundEndSlowMo.Signal, Participants.Num(), DelaySeconds);
+    EnsureRoundEndSlowMoTick();
+#else
+    (void)Minigame;
+    (void)bGameEnd;
+    (void)Signal;
+    (void)DelaySeconds;
+#endif
+}
+
+namespace
+{
+
     // ---- "cheat copytargetpath" (#152), on the client ---------------------------------------------------------------
 
     class APlayerCameraManagerFunctions : public UObject
@@ -6908,7 +7269,7 @@ bool UFortCheatManager::RunClientCheatCommand(APlayerController* PlayerControlle
     const bool bTargeted = SplitCheatTarget(Msg, Command, TargetName);
     const TArray<FString> Words = SplitWords(Command);
     // "bloom" and "recoil" too (#155).
-    const auto IsClientCommand = [](const FString& Candidate) { return Candidate.Equals(TEXT("togglebloom")) || Candidate.Equals(TEXT("togglerecoil")) || Candidate.Equals(TEXT("copytargetpath")); };
+    const auto IsClientCommand = [](const FString& Candidate) { return Candidate.Equals(TEXT("togglebloom")) || Candidate.Equals(TEXT("togglerecoil")) || Candidate.Equals(TEXT("copytargetpath")) || Candidate.Equals(TEXT("roundendslowmo")); };
     const FString Name = Words.Num() == 0 ? FString() : ResolveCommandName(PlayerController, Words[0], IsClientCommand);
     if (!IsClientCommand(Name))
     {
@@ -6928,6 +7289,10 @@ bool UFortCheatManager::RunClientCheatCommand(APlayerController* PlayerControlle
     else if (Words.Num() > 2 || (!Word.IsEmpty() && !Word.Equals(TEXT("on")) && !Word.Equals(TEXT("off"))))
     {
         Message = FString::Printf(TEXT("Usage: %s [on | off]; without on or off it toggles"), *Words[0]);
+    }
+    else if (Name.Equals(TEXT("roundendslowmo")))
+    {
+        Message = ToggleRoundEndSlowMo(Word);
     }
     else
     {

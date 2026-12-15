@@ -34,6 +34,7 @@
 #include "UObject/UnrealType.h"
 #include "Pawns/FortPawn.h"
 #include "Pawns/FortPlayerPawn.h"
+#include "Player/FortCheatManager.h"
 #include "Player/FortPlayerControllerZone.h"
 #include "Player/FortPlayerState.h"
 #include "Quests/FortQuestManager.h"
@@ -128,6 +129,28 @@ static UFunction* ClearPlayerInventoriesFunction = nullptr;
 static UFunction* HandleStateChangedForWarmupFunction = nullptr;
 static UFunction* HandleVolumeStateChangedForResetFunction = nullptr;
 static UFunction* HandleStateChangedForTransitionFunction = nullptr;
+// Client: Core's natives for the round/game end slow motion (StateChangedDelegate and the early end
+// signals), and one record per minigame it has seen. A cycle is armed once (the transition into
+// InProgress, or first being bound mid-game) and consumed by the first end signal; nothing re-arms a spent
+// cycle except the next InProgress, so a standing winner value in a hub can never loop it.
+static UFunction* HandleStateChangedForRoundEndSlowMoFunction = nullptr;
+static UFunction* HandleHideHUDForRoundEndSlowMoFunction = nullptr;
+static UFunction* HandleEndGameForRoundEndSlowMoFunction = nullptr;
+// MinigameEndGameDelegate's parameter order in this build (0 NextState, 1 EndMethod, 2 InstigatorPC,
+// 3 anything else), read off its signature when the handler is added: the exec steps them in that order.
+static int32_t EndGameDelegateParams[4] = { -1, -1, -1, -1 };
+static int32_t EndGameDelegateParamCount = 0;
+struct FRoundEndSlowMoRecord
+{
+    TWeakObjectPtr<AFortMinigame> Minigame;
+    uint8_t LastState = 0;
+    bool bArmed = false;
+    bool bWinnerWasClear = false;
+    bool bSuppressionLogged = false;
+    bool bHasLastState = false;
+};
+static TArray<FRoundEndSlowMoRecord> RoundEndSlowMoRecords;
+static TWeakObjectPtr<UWorld> RoundEndSlowMoClientWorld;
 // The build's NotifyStatEvent body; its two callers (the exec and UFortMinigameManager::SendStatEventWithTags) call
 // NotifyStatEventCall instead.
 static void (*NotifyStatEventOG)(AFortMinigame* This, uint8_t Type, UObject* TargetObject, AFortPlayerController* PlayerController, const FGameplayTagContainer& TargetTags,
@@ -2871,6 +2894,424 @@ void AFortMinigame::BindWorld(UWorld* World)
         HandleVolumeStateChangedForResetFunction ? L"; they return to PreGame and restart once their island is reset after a game (AFortVolumeManager::OnVolumeStateChanged)" : L"");
     UE_LOG(LogMinigame, Log, TEXT("Minigame: the minigames %s (%d already up)"), *(Handle.IsValid() ? What + L", bound as they spawn (UWorld::OnActorSpawned)"
         : FString(L"can't be bound as they spawn: the world's OnActorSpawned wasn't found")), Existing);
+#endif
+}
+
+// Client: the round/game end slow motion's ear. CurrentState replicates, so OnRep_CurrentState broadcasts
+// StateChangedDelegate here with each new state, in a hub game (where the match goes on and no winner notice
+// comes) as on a direct island (where the game's end is the match's end and the native notice plays it; the
+// cheat manager tells the two apart by GamePhase once the sequence is due). The Post states replicate about
+// 2.05s after the win condition on the island this was measured on (the winner display runs first, the HUD
+// already gone), so where the build broadcasts them on the client the early signals key the sequence off
+// the HUD going away with a winner decided, or the end-game delegate, at the moment the direct route's
+// notice plays it; the Post state remains the fallback, and the log line at each end says which signal
+// fired. One cycle is armed once (the transition into InProgress, or first being bound mid-game) and
+// consumed by the first end signal: a final round that reports PostRoundEnd and PostGameEnd, a repeated
+// end state, and a game bound after it ended play it once or not at all, and nothing re-arms a spent cycle
+// except the next InProgress, so a hub game's standing winner value cannot loop it. Nothing here runs per
+// frame or on a timer: the delegates are the only triggers.
+#if !UE_SERVER
+// A reflected no-argument query of the minigame (IsGameWinnerShown, IsLastRound, GetCurrentRoundWinner):
+// false/-1 where the build has no such function. Called at arm and end moments only, never per frame.
+static bool MinigameQueryBool(AFortMinigame* Minigame, const wchar_t* Name)
+{
+    UFunction* Function = Minigame ? Minigame->FindFunction(FName(Name, FNAME_Find)) : nullptr;
+    Reflection::FParams Params(Function);
+    return Function && Params.Call(Minigame) && Params.Take<bool>(L"ReturnValue");
+}
+
+static int32_t MinigameQueryInt(AFortMinigame* Minigame, const wchar_t* Name)
+{
+    UFunction* Function = Minigame ? Minigame->FindFunction(FName(Name, FNAME_Find)) : nullptr;
+    Reflection::FParams Params(Function);
+    return Function && Params.Call(Minigame) ? Params.Take<int32_t>(L"ReturnValue") : -1;
+}
+
+// Whether no winner is decided or being shown right now. The early signals only count for a cycle that
+// armed with the winner clear: a winner left over from an earlier cycle, or a hub game's standing values,
+// is set from the moment the game is armed and must never fire them (the Post state, a real transition,
+// still ends that cycle).
+static bool MinigameWinnerClear(AFortMinigame* Minigame)
+{
+    return !MinigameQueryBool(Minigame, L"IsGameWinnerShown") && MinigameQueryInt(Minigame, L"GetCurrentRoundWinner") == -1;
+}
+
+static FRoundEndSlowMoRecord* FindRoundEndSlowMoRecord(AFortMinigame* Minigame)
+{
+    for (FRoundEndSlowMoRecord& Record : RoundEndSlowMoRecords)
+    {
+        if (Record.Minigame.Get() == Minigame)
+        {
+            return &Record;
+        }
+    }
+    return nullptr;
+}
+
+static FRoundEndSlowMoRecord* RoundEndSlowMoRecordFor(AFortMinigame* Minigame)
+{
+    RoundEndSlowMoRecords.RemoveAll([](const FRoundEndSlowMoRecord& Record) { return !Record.Minigame.Get(); });
+    FRoundEndSlowMoRecord* Record = FindRoundEndSlowMoRecord(Minigame);
+    if (!Record && Minigame)
+    {
+        Record = &RoundEndSlowMoRecords[RoundEndSlowMoRecords.Emplace()];
+        Record->Minigame = Minigame;
+    }
+    return Record;
+}
+
+static bool IsArmedRoundEndSlowMo(AFortMinigame* Minigame)
+{
+    const FRoundEndSlowMoRecord* Record = Minigame ? FindRoundEndSlowMoRecord(Minigame) : nullptr;
+    return Record && Record->bArmed;
+}
+
+// Arm one cycle. Armed with a winner already decided, the early signals stay held for this cycle and only
+// the Post state can end it. The hub's own game is never armed.
+static void ArmRoundEndSlowMo(AFortMinigame* Minigame, const wchar_t* Reason)
+{
+    if (!Minigame || Minigame->Role == ROLE_Authority)
+    {
+        return;
+    }
+    FRoundEndSlowMoRecord* Record = RoundEndSlowMoRecordFor(Minigame);
+    if (Minigame->IsCuratedHub())
+    {
+        Record->bArmed = false;
+        UE_LOG(LogMinigame, Log, TEXT("RoundEndSlowMo: %s is the hub's own game, never armed (%s)"), *Minigame->GetName(), Reason);
+        return;
+    }
+    Record->bArmed = true;
+    Record->bSuppressionLogged = false;
+    Record->bWinnerWasClear = MinigameWinnerClear(Minigame);
+    UE_LOG(LogMinigame, Log, TEXT("RoundEndSlowMo: %s armed (%s, winner %s)"), *Minigame->GetName(), Reason,
+        Record->bWinnerWasClear ? L"clear" : L"already decided, early signals held for this cycle");
+}
+
+// Consume the cycle: spent until the next InProgress arms a new one. Returns whether it was armed.
+static bool SpendRoundEndSlowMo(AFortMinigame* Minigame)
+{
+    FRoundEndSlowMoRecord* Record = Minigame ? FindRoundEndSlowMoRecord(Minigame) : nullptr;
+    const bool bWasArmed = Record && Record->bArmed;
+    if (Record)
+    {
+        Record->bArmed = false;
+    }
+    return bWasArmed;
+}
+
+// An early end signal heard: the same consumption as the Post state's, with a short delay so a direct
+// match's GamePhase replication (its native winner notice) wins the race it should. Held, without
+// consuming, for a cycle that armed with a winner already decided, so the Post state can still end it.
+static void TriggerEarlyRoundEndSlowMo(AFortMinigame* Minigame, bool bGameEnd, const wchar_t* Signal)
+{
+    if (!Minigame || Minigame->Role == ROLE_Authority || !IsArmedRoundEndSlowMo(Minigame))
+    {
+        return;
+    }
+    if (Minigame->IsCuratedHub())
+    {
+        SpendRoundEndSlowMo(Minigame);
+        UE_LOG(LogMinigame, Log, TEXT("RoundEndSlowMo: %s is the hub's own game, its %s signal plays nothing"), *Minigame->GetName(), Signal);
+        return;
+    }
+    FRoundEndSlowMoRecord* Record = FindRoundEndSlowMoRecord(Minigame);
+    if (!Record->bWinnerWasClear)
+    {
+        if (!Record->bSuppressionLogged)
+        {
+            Record->bSuppressionLogged = true;
+            UE_LOG(LogMinigame, Log, TEXT("RoundEndSlowMo: %s's %s signal held (the winner was already decided when this cycle armed)"),
+                *Minigame->GetName(), Signal);
+        }
+        return;
+    }
+    SpendRoundEndSlowMo(Minigame);
+    UE_LOG(LogMinigame, Log, TEXT("RoundEndSlowMo: %s's %s end heard early (%s), before its Post state"), *Minigame->GetName(),
+        bGameEnd ? L"game" : L"round", Signal);
+    UFortCheatManager::OnMinigameRoundOrGameEnded(Minigame, bGameEnd, Signal, 0.2f);
+}
+#endif
+
+void AFortMinigame::HandleHideHUDForRoundEndSlowMo(bool bHideHUD)
+{
+#if !UE_SERVER
+    // The HUD going away is the moment asked for, but a device can hide it mid-round too: it only counts
+    // with a winner decided or being shown, which is the end display starting.
+    if (!bHideHUD || Role == ROLE_Authority || !IsArmedRoundEndSlowMo(this))
+    {
+        return;
+    }
+    if (!MinigameQueryBool(this, L"IsGameWinnerShown") && MinigameQueryInt(this, L"GetCurrentRoundWinner") == -1)
+    {
+        UE_LOG(LogMinigame, Log, TEXT("RoundEndSlowMo: %s hid the HUD with no winner decided, not an end"), *GetName());
+        return;
+    }
+    TriggerEarlyRoundEndSlowMo(this, MinigameQueryBool(this, L"IsLastRound"), L"HideHUD");
+#else
+    (void)bHideHUD;
+#endif
+}
+
+void AFortMinigame::HandleEndGameForRoundEndSlowMo(uint8_t NextState)
+{
+#if !UE_SERVER
+    TriggerEarlyRoundEndSlowMo(this, NextState == EFortMinigameState::GetPostGameEnd(), L"EndGameDelegate");
+#else
+    (void)NextState;
+#endif
+}
+
+DEFINE_FUNCTION(AFortMinigame::execHandleHideHUDForRoundEndSlowMo)
+{
+    P_GET_UBOOL(Z_Param_bHideHUD);
+    P_FINISH;
+    P_NATIVE_BEGIN;
+    static_cast<AFortMinigame*>(Context)->HandleHideHUDForRoundEndSlowMo(Z_Param_bHideHUD);
+    P_NATIVE_END;
+}
+
+DEFINE_FUNCTION(AFortMinigame::execHandleEndGameForRoundEndSlowMo)
+{
+    uint8_t Z_Param_NextState = 0;
+    for (int32_t Index = 0; Index < EndGameDelegateParamCount; ++Index)
+    {
+        if (EndGameDelegateParams[Index] == 2)
+        {
+            P_GET_OBJECT(UObject, Z_Param_InstigatorPC);
+            (void)Z_Param_InstigatorPC;
+        }
+        else if (EndGameDelegateParams[Index] == 0)
+        {
+            P_GET_PROPERTY(UByteProperty, Z_Param_NextStateValue);
+            Z_Param_NextState = Z_Param_NextStateValue;
+        }
+        else
+        {
+            P_GET_PROPERTY(UByteProperty, Z_Param_Other);
+            (void)Z_Param_Other;
+        }
+    }
+    P_FINISH;
+    P_NATIVE_BEGIN;
+    static_cast<AFortMinigame*>(Context)->HandleEndGameForRoundEndSlowMo(Z_Param_NextState);
+    P_NATIVE_END;
+}
+
+void AFortMinigame::HandleStateChangedForRoundEndSlowMo(uint8_t NewState)
+{
+#if !UE_SERVER
+    if (Role == ROLE_Authority)
+    {
+        return;
+    }
+    FRoundEndSlowMoRecord* Record = RoundEndSlowMoRecordFor(this);
+    const bool bWasInProgress = Record->bHasLastState && Record->LastState == EFortMinigameState::GetInProgress();
+    Record->LastState = NewState;
+    Record->bHasLastState = true;
+    if (NewState == EFortMinigameState::GetInProgress())
+    {
+        // Only the transition into InProgress arms a cycle; a repeated InProgress broadcast must not
+        // re-arm a spent one.
+        if (!bWasInProgress)
+        {
+            ArmRoundEndSlowMo(this, L"InProgress");
+        }
+        return;
+    }
+    if (NewState == EFortMinigameState::GetPostGameAbandon())
+    {
+        SpendRoundEndSlowMo(this);
+        UE_LOG(LogMinigame, Log, TEXT("RoundEndSlowMo: %s abandoned, nothing plays"), *GetName());
+        return;
+    }
+    const bool bRoundEnd = EFortMinigameState::HasPostRoundEnd() && NewState == EFortMinigameState::GetPostRoundEnd();
+    const bool bGameEnd = NewState == EFortMinigameState::GetPostGameEnd();
+    if (!bRoundEnd && !bGameEnd)
+    {
+        // PreGame, Setup, Warmup and the rest: a cycle that resets without an end spends its arm, so a
+        // stale one cannot fire inside the next cycle. The next InProgress arms afresh.
+        if (SpendRoundEndSlowMo(this))
+        {
+            UE_LOG(LogMinigame, Log, TEXT("RoundEndSlowMo: %s left InProgress without an end (state %d), arm spent"), *GetName(), NewState);
+        }
+        return;
+    }
+    if (IsCuratedHub())
+    {
+        // The hub's own game, which starts as its first player is added: not an island game, nothing plays.
+        SpendRoundEndSlowMo(this);
+        UE_LOG(LogMinigame, Log, TEXT("RoundEndSlowMo: %s is the hub's own game, its %s end plays nothing"), *GetName(), bGameEnd ? L"game" : L"round");
+        return;
+    }
+    if (!SpendRoundEndSlowMo(this))
+    {
+        UE_LOG(LogMinigame, Log, TEXT("RoundEndSlowMo: %s's %s end was not armed (bound after it ended, or a repeated end state), nothing plays"),
+            *GetName(), bGameEnd ? L"game" : L"round");
+        return;
+    }
+    UFortCheatManager::OnMinigameRoundOrGameEnded(this, bGameEnd, bGameEnd ? L"PostGameEnd" : L"PostRoundEnd", 0.0f);
+#else
+    (void)NewState;
+#endif
+}
+
+DEFINE_FUNCTION(AFortMinigame::execHandleStateChangedForRoundEndSlowMo)
+{
+    if (StateChangedPassesMinigame())
+    {
+        P_GET_OBJECT(AFortMinigame, Z_Param_Minigame);
+    }
+    P_GET_PROPERTY(UByteProperty, Z_Param_NewState);
+    P_FINISH;
+    P_NATIVE_BEGIN;
+    static_cast<AFortMinigame*>(Context)->HandleStateChangedForRoundEndSlowMo(Z_Param_NewState);
+    P_NATIVE_END;
+}
+
+bool AFortMinigame::HookClientNatives()
+{
+#if !UE_SERVER
+    if (HandleStateChangedForRoundEndSlowMoFunction)
+    {
+        return true;
+    }
+    static bool bLogged = false;
+    const UProperty* Property = StaticClass() && Finder::ResolveClassFunctionMap()
+        ? StaticClass()->FindPropertyByName(FName(L"StateChangedDelegate")) : nullptr;
+    const UFunction* Signature = Property && Property->GetClass()->HasAnyCastFlag(CASTCLASS_UMulticastDelegateProperty)
+        ? static_cast<const UFunction*>(static_cast<const UMulticastDelegateProperty*>(Property)->SignatureFunction) : nullptr;
+    const bool bReflected = EFortMinigameState::StaticEnum()
+        && EFortMinigameState::StaticEnumInfo().FindValue(L"PostGameEnd") != Reflection::InvalidEnumValue
+        && HasCurrentState() && FindStaticFunction_GetParticipatingPlayers();
+    HandleStateChangedForRoundEndSlowMoFunction = Signature && bReflected
+        ? StaticClass()->AddNativeFunction(L"HandleStateChangedForRoundEndSlowMo", &execHandleStateChangedForRoundEndSlowMo, Signature) : nullptr;
+    // The early signals, where the build has them: MinigameHideHUDDelegate (the HUD going away for the
+    // winner display) and MinigameEndGameDelegate (the end itself, with the state it goes to). Either may
+    // be broadcast on the server only in a given build; the Post state covers that, and the log line at
+    // each end says which signal actually fired.
+    const auto DelegateSignature = [](const wchar_t* Name) -> const UFunction*
+    {
+        const UProperty* Delegate = StaticClass() ? StaticClass()->FindPropertyByName(FName(Name, FNAME_Find)) : nullptr;
+        return Delegate && Delegate->GetClass()->HasAnyCastFlag(CASTCLASS_UMulticastDelegateProperty)
+            ? static_cast<const UFunction*>(static_cast<const UMulticastDelegateProperty*>(Delegate)->SignatureFunction) : nullptr;
+    };
+    if (const UFunction* HideHUDSignature = DelegateSignature(L"MinigameHideHUDDelegate"))
+    {
+        HandleHideHUDForRoundEndSlowMoFunction = StaticClass()->AddNativeFunction(L"HandleHideHUDForRoundEndSlowMo",
+            &execHandleHideHUDForRoundEndSlowMo, HideHUDSignature);
+    }
+    if (const UFunction* EndGameSignature = DelegateSignature(L"MinigameEndGameDelegate"))
+    {
+        EndGameDelegateParamCount = 0;
+        for (const UProperty* Field = EndGameSignature->GetChildProperties(); Field && EndGameDelegateParamCount < 4; Field = Field->Next)
+        {
+            const FString ParamName = Field->GetName();
+            EndGameDelegateParams[EndGameDelegateParamCount++] = ParamName.Equals(TEXT("NextState")) ? 0
+                : ParamName.Equals(TEXT("EndMethod")) ? 1
+                : ParamName.Equals(TEXT("InstigatorPC")) ? 2 : 3;
+        }
+        HandleEndGameForRoundEndSlowMoFunction = StaticClass()->AddNativeFunction(L"HandleEndGameForRoundEndSlowMo",
+            &execHandleEndGameForRoundEndSlowMo, EndGameSignature);
+    }
+    if (!bLogged)
+    {
+        bLogged = true;
+        if (HandleStateChangedForRoundEndSlowMoFunction)
+        {
+            UE_LOG(LogMinigame, Log, TEXT("Hook AFortMinigame::HandleStateChangedForRoundEndSlowMo: native (StateChangedDelegate on this client; PostRoundEnd %s, PostGameEnd; early signals HideHUD %s, EndGameDelegate %s)"),
+                EFortMinigameState::HasPostRoundEnd() ? L"found" : L"not found, the game's end only",
+                HandleHideHUDForRoundEndSlowMoFunction ? L"bound" : L"not in this build",
+                HandleEndGameForRoundEndSlowMoFunction ? L"bound" : L"not in this build");
+        }
+        else
+        {
+            UE_LOG(LogMinigame, Error, TEXT("Hook AFortMinigame::HandleStateChangedForRoundEndSlowMo: not added (StateChangedDelegate's signature %s, the minigame state and GetParticipatingPlayers %s), so a Creative round's and game's end plays no slow motion on this client"),
+                Signature ? L"found" : L"not found", bReflected ? L"found" : L"not found");
+        }
+    }
+    return HandleStateChangedForRoundEndSlowMoFunction != nullptr;
+#else
+    return false;
+#endif
+}
+
+#if !UE_SERVER
+static void BindClientMinigame(AFortMinigame* Minigame)
+{
+    if (!Minigame || !HandleStateChangedForRoundEndSlowMoFunction || Minigame->Role == ROLE_Authority)
+    {
+        return;
+    }
+    FMulticastScriptDelegate& StateChanged = Minigame->StateChangedDelegate;
+    StateChanged.AddUniqueDynamic(Minigame, HandleStateChangedForRoundEndSlowMoFunction->GetFName());
+    const auto BindEarly = [Minigame](const wchar_t* DelegateName, UFunction* Handler)
+    {
+        const UProperty* Property = Handler ? AFortMinigame::StaticClass()->FindPropertyByName(FName(DelegateName, FNAME_Find)) : nullptr;
+        if (Property)
+        {
+            Property->ContainerPtrToValuePtr<FMulticastScriptDelegate>(Minigame)->AddUniqueDynamic(Minigame, Handler->GetFName());
+        }
+    };
+    BindEarly(L"MinigameHideHUDDelegate", HandleHideHUDForRoundEndSlowMoFunction);
+    BindEarly(L"MinigameEndGameDelegate", HandleEndGameForRoundEndSlowMoFunction);
+    // First sighting only: bound mid-game (travelled into a hub island game under way, or the minigame
+    // spawned after this client arrived) it is armed now, so its end is still caught; bound after the end
+    // it stays spent until the next InProgress.
+    if (!FindRoundEndSlowMoRecord(Minigame))
+    {
+        FRoundEndSlowMoRecord* Record = RoundEndSlowMoRecordFor(Minigame);
+        Record->LastState = Minigame->CurrentState;
+        Record->bHasLastState = true;
+        if (Minigame->CurrentState == EFortMinigameState::GetInProgress())
+        {
+            ArmRoundEndSlowMo(Minigame, L"first bind, already InProgress");
+        }
+        else
+        {
+            UE_LOG(LogMinigame, Log, TEXT("RoundEndSlowMo: %s first bound in state %d, not armed"), *Minigame->GetName(), Minigame->CurrentState.Value);
+        }
+    }
+}
+#endif
+
+bool AFortMinigame::BindClientWorld(UWorld* World)
+{
+#if !UE_SERVER
+    if (!World || !HookClientNatives())
+    {
+        return false;
+    }
+    if (RoundEndSlowMoClientWorld.Get() == World)
+    {
+        // Bound when this client arrived here; minigames spawned since were bound as they spawned. There
+        // is deliberately no rescan: it would run for the whole session to catch a spawn the handler
+        // already sees.
+        return true;
+    }
+    RoundEndSlowMoClientWorld = World;
+    // Each island volume's UFortMinigameVolumeComponent spawns its minigame, in a hub as on a direct
+    // island, and it replicates to this client: bound as it spawns, and those already up below.
+    const FDelegateHandle Handle = World->AddOnActorSpawnedHandler(FOnActorSpawned::FDelegate::CreateLambda([](AActor* Actor)
+    {
+        BindClientMinigame(Actor ? Cast<AFortMinigame>(reinterpret_cast<UObject*>(Actor)) : nullptr);
+    }));
+    int32_t Existing = 0;
+    for (TObjectIterator<AFortMinigame> It; It; ++It)
+    {
+        AFortMinigame* Minigame = *It;
+        if (Minigame && !Minigame->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject) && Minigame->GetWorld() == World)
+        {
+            BindClientMinigame(Minigame);
+            ++Existing;
+        }
+    }
+    UE_LOG(LogMinigame, Log, TEXT("RoundEndSlowMo: this client's minigames play the CurveFloat_0 slow motion at a round's and game's end (StateChangedDelegate, %d already up%s)"),
+        Existing, Handle.IsValid() ? L", bound as they spawn (UWorld::OnActorSpawned)" : L"; can't be bound as they spawn: the world's OnActorSpawned wasn't found");
+    return true;
+#else
+    (void)World;
+    return false;
 #endif
 }
 
